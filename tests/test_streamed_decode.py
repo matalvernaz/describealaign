@@ -61,8 +61,8 @@ def test_decode_modes_get_distinct_cache_entries(tmp_path):
 
 
 def test_cache_key_stable_for_default_mode_distinct_for_sequential():
-    # Default-mode keys must not change (pre-existing cache entries stay
-    # valid); sequential mode must never collide with them.
+    # Saying honor_pts=True outright must give the default mode's key;
+    # sequential mode must never collide with it.
     assert da._audio_cache_key(AUDIO, 2) == da._audio_cache_key(AUDIO, 2, honor_pts=True)
     assert da._audio_cache_key(AUDIO, 2) != da._audio_cache_key(AUDIO, 2, honor_pts=False)
 

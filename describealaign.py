@@ -276,7 +276,7 @@ def _passthrough_end_gaps(audio_desc_times, video_times, copy_lead, copy_span, v
   return start_gap, end_gap
 
 
-def _copied_stream_span(audio_desc_file):
+def _copied_stream_span(audio_desc_file, audio_stream=0):
   """
   (lead, span, drift) of the recording's first audio stream, the one
   passthrough copies, read from its packets on its file's own timeline: how
@@ -290,13 +290,16 @@ def _copied_stream_span(audio_desc_file):
   starts later than its file keeps that delay in the output. Packets are
   read as a stream of lines and only the earliest start and latest end
   kept, so a long recording costs no memory.
+
+  *audio_stream* reads another of the file's audio streams the same way
+  (``_decode_container_track`` checks a video's own track with it).
   """
   try:
     probe = ffmpeg.probe(audio_desc_file, cmd=get_ffprobe())
     file_start = float(probe['format'].get('start_time') or 0.0)
   except (ffmpeg.Error, ValueError, KeyError, TypeError, OSError):
     return None
-  command = [get_ffprobe(), '-v', 'error', '-select_streams', 'a:0',
+  command = [get_ffprobe(), '-v', 'error', '-select_streams', f'a:{audio_stream}',
              '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', audio_desc_file]
   try:
     reader = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -616,12 +619,14 @@ def _audio_cache_key(media_file, num_channels, honor_pts=True, audio_stream=0):
   exact same length and timestamp — won't happen in any real workflow.
 
   The two decode modes (see ``_stream_decode_to_npy``) produce different
-  sample streams for timestamp-damaged files, so ``honor_pts=False`` gets a
-  distinct key. The default mode keeps the historical fingerprint so
-  pre-existing cache entries stay valid.
+  sample streams for timestamp-damaged files, so each gets a key of its own.
+  The default mode's key changed in 2.3.2: an entry made before then may hold
+  a decode that runs far longer than its file (see
+  ``_decode_container_track``), so those entries are never handed back. They
+  age out of the cache like any other.
 
   A track other than the first (``audio_stream``) is different audio from the
-  same file, so it gets a key of its own; the first keeps the historical one.
+  same file, so it gets a key of its own; the first's key names no track.
   Without this a file decoded once for its first track would hand that track
   back when another is asked for."""
   abs_path = os.path.abspath(media_file)
@@ -630,8 +635,7 @@ def _audio_cache_key(media_file, num_channels, honor_pts=True, audio_stream=0):
   except OSError:
     return None
   fingerprint = f"{abs_path}|{st.st_size}|{st.st_mtime_ns}|{AUDIO_SAMPLE_RATE}|{num_channels}"
-  if not honor_pts:
-    fingerprint += "|seq"
+  fingerprint += "|guarded" if honor_pts else "|seq"
   if audio_stream:
     fingerprint += f"|a{audio_stream}"
   return hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:32]
@@ -672,7 +676,8 @@ _DECODE_READ_BYTES = 8 * 1024 * 1024
 _DECODE_COPY_FRAMES = 4 * 1024 * 1024
 
 
-def _stream_decode_to_npy(media_file, num_channels, npy_path, honor_pts=True, audio_stream=0):
+def _stream_decode_to_npy(media_file, num_channels, npy_path, honor_pts=True, audio_stream=0,
+                          anchor_start=True):
   """Decode the first audio track of *media_file* to a ``(channels, samples)``
   C-order float32 ``.npy`` at *npy_path*, never holding the track in memory.
 
@@ -690,6 +695,12 @@ def _stream_decode_to_npy(media_file, num_channels, npy_path, honor_pts=True, au
   whose PTS carry no meaning for alignment and, when damaged, make async
   gap-filling inflate the decode with minutes of fabricated silence.
 
+  ``anchor_start=False`` (with ``honor_pts=True``) drops ``first_pts=0``:
+  gaps are still filled, but a track that starts after its file is no longer
+  padded up to its start, and neither is a gap that falls exactly where the
+  track changes format. It is what ``_decode_container_track`` falls back on
+  for a track that changes format partway through.
+
   Returns the per-channel sample count. Raises RuntimeError on ffmpeg
   failure, a trailing partial frame, or an empty decode.
   """
@@ -697,7 +708,7 @@ def _stream_decode_to_npy(media_file, num_channels, npy_path, honor_pts=True, au
   output_kwargs = dict(format='s16le', acodec='pcm_s16le', map=f'0:a:{audio_stream}',
                        ac=num_channels, ar=AUDIO_SAMPLE_RATE, loglevel='error')
   if honor_pts:
-    output_kwargs['af'] = 'aresample=async=1:first_pts=0'
+    output_kwargs['af'] = 'aresample=async=1:first_pts=0' if anchor_start else 'aresample=async=1'
   ffmpeg_command = ffmpeg.input(media_file).output('-', **output_kwargs)
   args = ffmpeg_command.compile(cmd=get_ffmpeg())
   proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -772,6 +783,105 @@ def _stream_decode_to_npy(media_file, num_channels, npy_path, honor_pts=True, au
   return n_frames
 
 
+# A container track's decode ends where the track does, so it cannot run past
+# its file by more than a packet or so (0.03 s on the files measured). Past
+# this many seconds over, the decode is taken to be inflated.
+_DECODE_OVERRUN_SECONDS = 1.0
+
+# The piecewise decode does not pad a track up to a late start, so it only
+# stands in for the first decode when the track starts this close to its file.
+_PIECEWISE_MAX_LEAD_SECONDS = 0.05
+
+# How close a decode must come to the length of its track's own packets to be
+# taken as that track, whole and in place.
+_PIECEWISE_MATCH_SECONDS = 0.1
+
+
+def _probe_file_seconds(media_file):
+  """How long *media_file* runs, in seconds as ffprobe reports it. None when
+  that cannot be read. Never raises."""
+  try:
+    probe = ffmpeg.probe(media_file, cmd=get_ffprobe())
+    seconds = float(probe['format']['duration'])
+  except Exception:
+    return None
+  return seconds if np.isfinite(seconds) and seconds > 0 else None
+
+
+def _decode_container_track(media_file, num_channels, npy_path, audio_stream=0):
+  """Decode a container's audio track onto its video's timeline (the
+  ``honor_pts=True`` decode of ``_stream_decode_to_npy``) and catch the case
+  where that decode comes out longer than the file.
+
+  ffmpeg rebuilds its filter graph when a track changes format partway
+  through: a broadcast capture that goes from surround to stereo for a break,
+  or an AC-3 stream whose downmix levels change (a damaged frame is enough).
+  Each rebuild starts a new resampler, and ``first_pts=0`` makes that
+  resampler pad silence from zero up to the moment of the change. The decode
+  then runs longer than the file, with everything after each change pushed
+  late, and an alignment made against it puts the description in the wrong
+  place.
+
+  So the decode's length is checked against the file's. One that runs past it
+  is decoded again without ``first_pts``, which pads nothing at a rebuild.
+  That decode still fills a hole in the timestamps, except one that falls
+  exactly at a change of format, and it does not pad a track up to a late
+  start. So it replaces the first decode only when the track starts with its
+  file and the second decode comes to the length of the track's own packets
+  (see ``_copied_stream_span``). In every other case the first decode stands,
+  as it did before this check existed: the file's length or the packets
+  cannot be read, the track starts late, or the second decode fails or is
+  not the track's length. A first decode that is itself the length of the
+  track's packets stands too (the file's stated length is what is off).
+  Never raises on its own account: only the first decode's errors pass
+  through.
+
+  Returns the per-channel sample count of the decode left at *npy_path*.
+  """
+  n_frames = _stream_decode_to_npy(media_file, num_channels, npy_path, True, audio_stream)
+  duration = _probe_file_seconds(media_file)
+  decoded = n_frames / AUDIO_SAMPLE_RATE
+  if duration is None or decoded <= duration + _DECODE_OVERRUN_SECONDS:
+    return n_frames
+  print(f"  decode of {os.path.basename(media_file)} ran {decoded:.1f}s, past the file's {duration:.1f}s "
+        f"(ffmpeg pads silence in where a track changes format partway)")
+  try:
+    span = _copied_stream_span(media_file, audio_stream)
+  except Exception:
+    span = None
+  if span is None:
+    print("  its track's packets cannot be read, so the decode is kept as it is")
+    return n_frames
+  lead, track_seconds, _ = span
+  if abs(decoded - (lead + track_seconds)) <= _PIECEWISE_MATCH_SECONDS:
+    print(f"  its track's packets do run {lead + track_seconds:.1f}s, so the decode is kept as it is")
+    return n_frames
+  if abs(lead) > _PIECEWISE_MAX_LEAD_SECONDS:
+    print("  its track does not start with the file, so the decode is kept as it is")
+    return n_frames
+  retry_path = npy_path + '.piecewise'
+  try:
+    try:
+      retry_frames = _stream_decode_to_npy(media_file, num_channels, retry_path, True, audio_stream,
+                                           anchor_start=False)
+    except (RuntimeError, OSError) as exc:
+      print(f"  decoding it again without that padding failed ({exc}); the first decode is kept")
+      return n_frames
+    retried = retry_frames / AUDIO_SAMPLE_RATE
+    if abs(retried - track_seconds) > _PIECEWISE_MATCH_SECONDS:
+      print(f"  decoded again without that padding it ran {retried:.1f}s for a track of "
+            f"{track_seconds:.1f}s; the first decode is kept")
+      return n_frames
+    os.replace(retry_path, npy_path)
+    print(f"  decoded again without that padding: {retried:.1f}s")
+    return retry_frames
+  finally:
+    try:
+      os.remove(retry_path)
+    except OSError:
+      pass
+
+
 # Frames per slice for scratch copies and other bounded in-place passes over
 # (channels, samples) arrays: 8M frames = 64 MB of dirty float32 stereo per
 # slice, flushed as we go so dirty pages never pile up against a container
@@ -839,7 +949,10 @@ def parse_audio_from_file(media_file, num_channels=2, cache_dir=None, honor_pts=
 
   decode_target = cache_path + '.decode'
   try:
-    _stream_decode_to_npy(media_file, num_channels, decode_target, honor_pts, audio_stream)
+    if honor_pts:
+      _decode_container_track(media_file, num_channels, decode_target, audio_stream)
+    else:
+      _stream_decode_to_npy(media_file, num_channels, decode_target, honor_pts, audio_stream)
     _evict_until_fits(cache_dir, os.path.getsize(decode_target))
     os.replace(decode_target, cache_path)
   finally:

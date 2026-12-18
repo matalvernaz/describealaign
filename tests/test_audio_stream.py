@@ -30,14 +30,17 @@ def _binaries():
 
 # --- the decode cache --------------------------------------------------------
 
-def test_the_first_track_keeps_its_historical_cache_key(tmp_path):
+def test_the_first_track_s_key_names_no_track(tmp_path):
+    # The key is pinned so it only changes on purpose. It last did in 2.3.2
+    # ("|guarded"), to leave behind entries that may hold an inflated decode.
     f = tmp_path / 'a.mkv'
     f.write_bytes(b'x' * 100)
     st = os.stat(f)
-    old = f"{os.path.abspath(f)}|{st.st_size}|{st.st_mtime_ns}|{da.AUDIO_SAMPLE_RATE}|2"
-    expected = hashlib.sha256(old.encode('utf-8')).hexdigest()[:32]
+    before_232 = f"{os.path.abspath(f)}|{st.st_size}|{st.st_mtime_ns}|{da.AUDIO_SAMPLE_RATE}|2"
+    expected = hashlib.sha256((before_232 + "|guarded").encode('utf-8')).hexdigest()[:32]
     assert da._audio_cache_key(str(f), 2) == expected
     assert da._audio_cache_key(str(f), 2, audio_stream=0) == expected
+    assert expected != hashlib.sha256(before_232.encode('utf-8')).hexdigest()[:32]
 
 
 def test_another_track_gets_a_key_of_its_own(tmp_path):
