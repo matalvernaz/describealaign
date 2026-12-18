@@ -1790,8 +1790,36 @@ def _label_ad_track(out_kwargs, language):
     out_kwargs['metadata:s:0'] = f'language={language}'
 
 
+def _set_audio_dispositions(out_kwargs, n_audio, audio_stream=0, keep_original_default=False):
+  """Flag the AD track as a description, and say which track plays by default.
+
+  The AD is output audio stream 0 and the video's own audio follows it, so the
+  video's track i is output stream i + 1. By default the AD is the default
+  track and every original track is not.
+
+  With keep_original_default, the original track the AD was aligned against
+  (audio_stream) stays the default and the AD is only flagged as a description.
+  A player that goes by the default flag then starts on the programme's own
+  sound, and a listener who wants the description picks the AD track.
+  Jellyfin, for one, ignores the visual_impaired flag and breaks a tie between
+  two tracks in the same language with the default flag. A video with no audio
+  of its own has nothing else to play, so its AD stays the default.
+  """
+  original_is_default = keep_original_default and n_audio > 0
+  if original_is_default:
+    out_kwargs['disposition:a:0'] = 'visual_impaired'
+  else:
+    out_kwargs['disposition:a:0'] = 'default+visual_impaired'
+  default_original = audio_stream if audio_stream < n_audio else 0
+  for i in range(n_audio):
+    if original_is_default and i == default_original:
+      out_kwargs[f'disposition:a:{i + 1}'] = 'default'
+    else:
+      out_kwargs[f'disposition:a:{i + 1}'] = '0'
+
+
 def write_passthrough_media_to_disk(output_filename, video_file, audio_desc_file, video_offset,
-                                    ad_language=None, audio_stream=0):
+                                    ad_language=None, audio_stream=0, keep_original_default=False):
   """
   Mux the AD source file directly into the output, bit-perfect, with at
   most a constant ``itsoffset`` to handle the start delay. No decode, no
@@ -1815,12 +1843,11 @@ def write_passthrough_media_to_disk(output_filename, video_file, audio_desc_file
   out_kwargs = {
     'acodec': 'copy', 'vcodec': 'copy', 'scodec': 'copy',
     'max_interleave_delta': str(MUX_MAX_INTERLEAVE_DELTA_US), 'loglevel': 'error',
-    'disposition:a:0': 'default+visual_impaired',
   }
   _label_ad_track(out_kwargs, _ad_track_language(layout, ad_language, audio_stream))
+  _set_audio_dispositions(out_kwargs, n_audio, audio_stream, keep_original_default)
   for i, title in enumerate(audio_stream_titles):
     label = title or ('original' if n_audio == 1 else f'audio {i + 1}')
-    out_kwargs[f'disposition:a:{i + 1}'] = '0'
     out_kwargs[f'metadata:s:a:{i + 1}'] = f'title={label}'
   # Map only the AD file's first audio stream — an MP3/M4A AD source can
   # legitimately ship with embedded cover art (a JPEG video stream), and
@@ -1845,7 +1872,8 @@ def write_passthrough_media_to_disk(output_filename, video_file, audio_desc_file
 # outputs a new media file with the replaced audio (which includes audio descriptions)
 def write_replaced_media_to_disk(output_filename, media_arr, video_file=None, audio_desc_file=None,
                                  setts_cmd=None, video_offset=None, after_start_key_frame=None,
-                                 median_slope=1., ad_language=None, audio_stream=0):
+                                 median_slope=1., ad_language=None, audio_stream=0,
+                                 keep_original_default=False):
   # probe source video for the full preservable stream layout (audio titles,
   # subtitle codecs, attachment count) so every track is mapped through.
   if video_file is not None:
@@ -1879,12 +1907,11 @@ def write_replaced_media_to_disk(output_filename, media_arr, video_file=None, au
         'acodec': 'copy', 'vcodec': 'copy', 'scodec': 'copy',
         'max_interleave_delta': str(MUX_MAX_INTERLEAVE_DELTA_US), 'loglevel': 'error',
         'c:a:0': 'aac',
-        'disposition:a:0': 'default+visual_impaired',
       }
       _label_ad_track(out_kwargs, ad_track_language)
+      _set_audio_dispositions(out_kwargs, n_audio, audio_stream, keep_original_default)
       for i, title in enumerate(audio_stream_titles):
         label = title or ('original' if n_audio == 1 else f'audio {i + 1}')
-        out_kwargs[f'disposition:a:{i + 1}'] = '0'
         out_kwargs[f'metadata:s:a:{i + 1}'] = f'title={label}'
       # media_input here is the raw-PCM pipe — exactly one stream, no
       # cover art risk. The AD-side cover-art guard lives in the other
@@ -1917,9 +1944,9 @@ def write_replaced_media_to_disk(output_filename, media_arr, video_file=None, au
       'max_interleave_delta': str(MUX_MAX_INTERLEAVE_DELTA_US), 'loglevel': 'error',
       'strict': standards, 'movflags': 'frag_keyframe',
       'bsf:v': f'setts=pts=\'{setts_cmd}\':dts=\'{setts_cmd}\'',
-      'disposition:a:0': 'default+visual_impaired',
     }
     _label_ad_track(out_kwargs, ad_track_language)
+    _set_audio_dispositions(out_kwargs, n_audio, audio_stream, keep_original_default)
     # Apply the subtitle retime filter ONLY to text-based subtitles. Bitmap
     # subtitle codecs (PGS/DVDSub/etc) carry their own presentation timestamps
     # inside the packets — ffmpeg's `setts` bitstream filter either errors
@@ -1934,7 +1961,6 @@ def write_replaced_media_to_disk(output_filename, media_arr, video_file=None, au
       label = title or ('original' if n_audio == 1 else f'audio {i + 1}')
       # retime each original audio track to stay in sync with the adjusted video timestamps
       out_kwargs[f'bsf:a:{i + 1}'] = f"setts=ts='{setts_cmd}'"
-      out_kwargs[f'disposition:a:{i + 1}'] = '0'
       out_kwargs[f'metadata:s:a:{i + 1}'] = f'title={label}'
     # In this branch media_input IS the AD file (the `else` branch above,
     # where media_arr is None). Same cover-art hazard as the passthrough
@@ -3269,7 +3295,7 @@ def align(video_features, audio_desc_features, video_energy, audio_desc_energy, 
 # this is the main function of this script, it calls the other functions in order
 def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitch_correction=False,
             output_dir=default_output_dir, alignment_dir=default_alignment_dir, dry_run=False,
-            ad_language=None, audio_stream=0, no_refine=False):
+            ad_language=None, audio_stream=0, no_refine=False, keep_original_default=False):
   video_files, has_audio_extensions = get_sorted_filenames(video, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS)
   
   if yes == False and sum(has_audio_extensions) > 0:
@@ -3460,7 +3486,8 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
         try:
           write_passthrough_media_to_disk(tmp_output_filename, video_file, audio_desc_file,
                                            video_offset=passthrough_offset,
-                                           ad_language=ad_language, audio_stream=audio_stream)
+                                           ad_language=ad_language, audio_stream=audio_stream,
+                                           keep_original_default=keep_original_default)
           _atomic_finalize()
         except Exception:
           _cleanup_tmp()
@@ -3579,7 +3606,8 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
           try:
             write_replaced_media_to_disk(tmp_output_filename, video_arr, None if has_audio_extension else video_file,
                                          median_slope=median_slope, ad_language=ad_language,
-                                         audio_stream=audio_stream)
+                                         audio_stream=audio_stream,
+                                         keep_original_default=keep_original_default)
             _atomic_finalize()
           except Exception:
             _cleanup_tmp()
@@ -3605,7 +3633,8 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
           write_replaced_media_to_disk(tmp_output_filename, None, video_file, audio_desc_file,
                                        setts_cmd, video_offset, after_start_key_frame,
                                        median_slope=median_slope, ad_language=ad_language,
-                                       audio_stream=audio_stream)
+                                       audio_stream=audio_stream,
+                                       keep_original_default=keep_original_default)
           _atomic_finalize()
         except Exception:
           _cleanup_tmp()
@@ -4271,6 +4300,11 @@ def command_line_interface():
                       help='Which of the video\'s audio streams to align against and fill ' + \
                            'the description\'s gaps from, counting from 0. Default 0, the ' + \
                            'first. A release whose first track is a dub needs the original\'s.')
+  parser.add_argument('--keep_original_default', action='store_true',
+                      help='Leave the video\'s own audio as the default track and add the ' + \
+                           'description as an extra track flagged for the visually impaired. ' + \
+                           'Default is to make the description the default track. The track ' + \
+                           'kept as default is the one aligned against (see --audio_stream).')
   parser.add_argument('--no_refine', action='store_true',
                       help="Skips pass 3, which bends the alignment where the description's speed "
                            "changes inside one of pass 2's straight pieces (broadcast recordings "
@@ -4319,7 +4353,7 @@ def command_line_interface():
           combine(args.video, args.audio, args.stretch_audio, True, args.prepend,
                   args.no_pitch_correction, args.output_dir, args.alignment_dir, args.dry_run,
                   ad_language=args.ad_language, audio_stream=args.audio_stream,
-                  no_refine=args.no_refine)
+                  no_refine=args.no_refine, keep_original_default=args.keep_original_default)
         except KeyboardInterrupt:
           print("\nWatch mode stopped.")
           break
@@ -4331,7 +4365,7 @@ def command_line_interface():
       combine(args.video, args.audio, args.stretch_audio, args.yes, args.prepend,
               args.no_pitch_correction, args.output_dir, args.alignment_dir, args.dry_run,
               ad_language=args.ad_language, audio_stream=args.audio_stream,
-              no_refine=args.no_refine)
+              no_refine=args.no_refine, keep_original_default=args.keep_original_default)
   else:
     parser.print_usage()
 
