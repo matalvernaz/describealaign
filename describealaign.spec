@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
+import sys
 
 a = Analysis(
     ['describealaign.py'],
@@ -16,6 +17,12 @@ a = Analysis(
     excludes=[],
     noarchive=False,
 )
+if sys.platform.startswith('linux'):
+    # GTK loads libraries of the user's system, such as libnotify. Those need the system's GLib and
+    # what comes with it, and fail with the older copies from the build machine.
+    from_system = ('libglib-2.0', 'libgobject-2.0', 'libgio-2.0', 'libgmodule-2.0', 'libgthread-2.0', 'libmount', 'libblkid',
+                   'libselinux', 'libpcre2-8', 'libsystemd', 'libgcrypt', 'libgpg-error', 'libcap', 'liblz4')
+    a.binaries = [one for one in a.binaries if os.path.basename(one[0]).split('.so')[0] not in from_system]
 pyz = PYZ(a.pure)
 
 exe = EXE(
