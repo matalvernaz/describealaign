@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import describealaign as da
-from test_refine_pass3 import FPS, _mapped, _recording, _video_features
+from test_refine_pass3 import AUDIO, FPS, VIDEO, _binaries, _mapped, _recording, _video_features
 
 LENGTH = 120.         # seconds of video, and of recording
 OFFSET_SECONDS = 22.  # how long the recording stays off the line at one end
@@ -73,11 +73,8 @@ def test_a_recording_behind_the_video_at_its_end_is_not_bent_past_it():
     assert da._replaced_recording_samples(new_xs, new_ys) == da._replaced_recording_samples(xs, ys)
 
 
-def test_pass_3_holds_every_bend_to_the_moment_pass_2_stops_at(monkeypatch):
-    # Pass 2 never maps past the video's last frame, (frames - 1) / 210 s. The
-    # renderer's array can be shorter than one whole frame more, so pass 3 has
-    # to stop at the same moment, not a frame later.
-    xs, ys, audio, video, _, _ = _whole_video_case(_behind_at_the_end, seed=33)
+def _watch_refusal_limits(monkeypatch):
+    """The video_end each _refine_refusal call is given from here on, as a list that fills up."""
     limits = []
     refusal = da._refine_refusal
 
@@ -86,8 +83,56 @@ def test_pass_3_holds_every_bend_to_the_moment_pass_2_stops_at(monkeypatch):
         return refusal(*args, **kwargs)
 
     monkeypatch.setattr(da, '_refine_refusal', watched)
+    return limits
+
+
+def test_pass_3_holds_every_bend_to_the_end_of_the_video_it_is_given(monkeypatch):
+    xs, ys, audio, video, _, _ = _whole_video_case(_behind_at_the_end, seed=33)
+    limits = _watch_refusal_limits(monkeypatch)
+    given = len(video) / FPS   # a frame past the features' last, as pass 2's cap can be
+    da.refine_alignment(xs, ys, audio, video, 1.0, video_end=given)
+    assert limits and set(limits) == {given}
+
+
+def test_given_no_end_pass_3_stops_at_the_last_feature_frame(monkeypatch):
+    # A caller with no cap to give: the last frame the features have, not a
+    # frame later, which the renderer's array may not reach.
+    xs, ys, audio, video, _, _ = _whole_video_case(_behind_at_the_end, seed=33)
+    limits = _watch_refusal_limits(monkeypatch)
     da.refine_alignment(xs, ys, audio, video, 1.0)
     assert limits and set(limits) == {(len(video) - 1) / FPS}
+
+
+def _features(samples):
+    return [da.get_energy(samples), da.get_zero_crossings(samples)] + da.get_freq_bands(samples)
+
+
+def test_align_gives_pass_3_the_end_pass_2_caps_at(tmp_path, monkeypatch):
+    # Pass 2 caps its last node on the energy array. Energy keeps a last half
+    # frame that the other features drop, so with 210k + 105 samples of video
+    # the features pass 3 is handed are one frame shorter than the energy
+    # array (Ephemeral's were). Pass 3 must be held to pass 2's cap, not to a
+    # frame before it, or it refuses a bend pass 2 itself could have made.
+    _binaries()
+    video = da.parse_audio_from_file(VIDEO, 2, cache_dir=str(tmp_path))
+    video = video[:, :video.shape[1] - video.shape[1] % 210 - 105]
+    video_features = _features(video)
+    del video
+    assert len(video_features[0]) == len(video_features[1]) + 1
+    audio = da.parse_audio_from_file(AUDIO, 2, cache_dir=str(tmp_path), honor_pts=False)
+    audio_features = _features(audio)
+    del audio
+    handed = []
+    refine = da.refine_alignment
+
+    def watched(*args, **kwargs):
+        handed.append((len(args[3]), kwargs.get('video_end')))
+        return refine(*args, **kwargs)
+
+    monkeypatch.setattr(da, 'refine_alignment', watched)
+    da.align(video_features, audio_features, video_features[0], audio_features[0])
+    energy_frames = len(video_features[0])
+    assert handed == [(energy_frames - 1, (energy_frames - 1) / FPS)]
 
 
 def _refusal(ys, chain_ys, video_end=30.):

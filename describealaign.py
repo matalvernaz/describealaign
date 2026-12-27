@@ -2755,7 +2755,8 @@ def sync_check_percentages(tally, video_seconds=None):
   return result
 
 
-def refine_alignment(audio_desc_times, video_times, audio_desc_features, video_features, median_slope=None):
+def refine_alignment(audio_desc_times, video_times, audio_desc_features, video_features, median_slope=None,
+                     video_end=None):
   """
   Pass 3. Returns (audio_desc_times, video_times, report): the map, bent where
   the recording measures off it and otherwise exactly as given, and a report:
@@ -2775,8 +2776,13 @@ def refine_alignment(audio_desc_times, video_times, audio_desc_features, video_f
             "line_audio_times": audio_desc_times.copy(), "line_video_times": video_times.copy()}
   replace_mask = _replace_mask(audio_desc_times, video_times)
   map_audio, map_video = _refine_interpolable(audio_desc_times * fps, video_times * fps)
-  # the last moment pass 2 maps to: a bend may not move a node past it, or before 0
-  video_end = (len(video_features) - 1) / fps
+  # A bend may not move a node past the video's last moment, or before 0.
+  # align() gives the moment pass 2 caps its own last node at, which it reads
+  # from the energy array. The features here are cut to the shortest of three
+  # and can be a frame shorter than that, so their length is only the answer
+  # for a caller that has no cap to give.
+  if video_end is None:
+    video_end = (len(video_features) - 1) / fps
   line_tally, final_tally = {}, {}
   measured = []                 # per chain: (first, last, grid frames, best lags, anchors) on the given map
   bent_chains = []              # (first, last, chain audio, chain video)
@@ -3311,18 +3317,21 @@ def align(video_features, audio_desc_features, video_energy, audio_desc_energy, 
     if y[0] < 0:
       x[0] = x[1] - (y[1] / slope_start)
       y[0] = 0
+  # the video's last moment: the last node is capped here, and pass 3 is held to it too
+  video_end = (len(video_energy) - 1) / 210.
   if (x[-1] - x[-2]) > 2:
     slope_end = (y[-1] - y[-2]) / (x[-1] - x[-2])
     x[-1] = ((len(audio_desc_energy) - 1) / 210.)
     y[-1] = y[-2] + ((x[-1] - x[-2]) * slope_end)
-    if y[-1] > ((len(video_energy) - 1) / 210.):
-      y[-1] = ((len(video_energy) - 1) / 210.)
+    if y[-1] > video_end:
+      y[-1] = video_end
       x[-1] = x[-2] + ((y[-1] - y[-2]) / slope_end)
   
   path[:,:2] /= 210.
   if refine:
     print("  refining match: pass 3...      \r", end='')
-    x, y, report = refine_alignment(x, y, audio_desc_features_scaled, video_features_scaled, median_slope)
+    x, y, report = refine_alignment(x, y, audio_desc_features_scaled, video_features_scaled, median_slope,
+                                    video_end=video_end)
   else:
     report = {"applied": False}
   if refinement is not None:
