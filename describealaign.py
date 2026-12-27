@@ -1288,6 +1288,22 @@ def _replaced_recording_samples(audio_desc_times, video_times):
   return runs
 
 
+def _require_segments_inside_video(y_samples, replace_mask, video_length):
+  """
+  Stop with a message that says what is wrong when a segment the renderer is
+  to replace asks for video sound that isn't there. A start before 0 would be
+  read as counted from the end of the array, so the segment's slice comes out
+  empty or short, and one that ends past the last sample has less room than it
+  fills: either way the failure used to be numpy's "could not broadcast input
+  array", which says nothing about the map.
+  """
+  for i in np.flatnonzero(replace_mask):
+    start, end = int(y_samples[i]), int(y_samples[i + 1])
+    if start < 0 or end > video_length:
+      raise RuntimeError(f"The alignment places the recording outside the video's sound: segment {i} "
+                         f"covers video samples {start} to {end}, and the video has {video_length}.")
+
+
 # use the smooth alignment to replace runs of video sound with corresponding described audio
 def replace_aligned_segments(video_arr, audio_desc_arr, audio_desc_times, video_times, no_pitch_correction,
                              scratch_dir=None):
@@ -1497,6 +1513,7 @@ def replace_aligned_segments(video_arr, audio_desc_arr, audio_desc_times, video_
   _stretch_start = time.monotonic()
   num_segments = len(x) - 1
   replace_mask = _replace_mask(audio_desc_times, video_times)
+  _require_segments_inside_video(y_samples, replace_mask, video_arr.shape[1])
 
   # Snapshot the original video audio at every AD-region boundary BEFORE the
   # main loop overwrites it, so we can equal-power crossfade the seam later.
@@ -2611,17 +2628,32 @@ def _refine_splice(audio_desc_times, video_times, first, last, chain_audio, chai
   return audio, video
 
 
-def _refine_refusal(audio_desc_times, video_times, first, last, chain_audio, chain_video, added):
+def _refine_leaves_video(old_video, chain_video, video_end):
+  """
+  Whether a bend moves a node out of the video: before its first moment, or
+  past video_end, its last. The renderer has no video sound there to replace.
+  A node pass 2 itself left outside may stay where it is, but go no further.
+  """
+  earliest = min(0., float(np.min(old_video)))
+  latest = max(video_end, float(np.max(old_video)))
+  return bool(np.min(chain_video) < earliest or np.max(chain_video) > latest)
+
+
+def _refine_refusal(audio_desc_times, video_times, first, last, chain_audio, chain_video, added,
+                    video_end=None):
   """
   Why a bend may not be kept, or None. Node order: every neighbouring pair of
   pass-2 nodes that increased on both axes still does (a pair pass 2 left
   backwards stays as it was), and every added node sits strictly between its
   neighbours. Coverage: the recording samples the renderer places are exactly
-  the same runs, to the sample.
+  the same runs, to the sample. Inside the video: when video_end (the video's
+  last moment, in seconds) is given, no node leaves the video.
   """
   original = np.flatnonzero(~added)
   old_audio = audio_desc_times[first:last + 1]
   old_video = video_times[first:last + 1]
+  if video_end is not None and _refine_leaves_video(old_video, chain_video, video_end):
+    return "outside the video"
   increased = (np.diff(old_audio) > 0) & (np.diff(old_video) > 0)
   still = (np.diff(chain_audio[original]) > 0) & (np.diff(chain_video[original]) > 0)
   if np.any(increased & ~still):
@@ -2743,6 +2775,8 @@ def refine_alignment(audio_desc_times, video_times, audio_desc_features, video_f
             "line_audio_times": audio_desc_times.copy(), "line_video_times": video_times.copy()}
   replace_mask = _replace_mask(audio_desc_times, video_times)
   map_audio, map_video = _refine_interpolable(audio_desc_times * fps, video_times * fps)
+  # the last moment pass 2 maps to: a bend may not move a node past it, or before 0
+  video_end = (len(video_features) - 1) / fps
   line_tally, final_tally = {}, {}
   measured = []                 # per chain: (first, last, grid frames, best lags, anchors) on the given map
   bent_chains = []              # (first, last, chain audio, chain video)
@@ -2767,7 +2801,10 @@ def refine_alignment(audio_desc_times, video_times, audio_desc_features, video_f
       correction = _refine_stretch_correction(curve, low, high)
       # Bend freely first. If that would change what the renderer replaces, keep
       # the junctions inside the stretch rigid; and at a chain's end, ease the
-      # correction to 0 so the hole beyond keeps its shape too.
+      # correction to 0 so the hole beyond keeps its shape too. Easing is also
+      # what keeps a chain that starts or ends with the video inside it: a
+      # recording 39 ms ahead of the video at its start would otherwise have
+      # its first node moved to before the video begins.
       junctions = _refine_junctions(audio_desc_times, video_times, replace_mask, first, last,
                                     grid_seconds[low], grid_seconds[high])
       attempts = [(correction, rigid), (correction, rigid | junctions)]
@@ -2777,7 +2814,8 @@ def refine_alignment(audio_desc_times, video_times, audio_desc_features, video_f
         trial = total + attempt
         chain_audio, chain_video, added = _refine_bend(audio_desc_times, video_times, replace_mask,
                                                        first, last, grid_seconds, trial / fps, attempt_rigid)
-        reason = _refine_refusal(audio_desc_times, video_times, first, last, chain_audio, chain_video, added)
+        reason = _refine_refusal(audio_desc_times, video_times, first, last, chain_audio, chain_video, added,
+                                 video_end=video_end)
         if reason is None:
           break
       if reason is None:
