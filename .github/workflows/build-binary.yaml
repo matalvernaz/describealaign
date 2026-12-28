@@ -1,26 +1,36 @@
 name: Build and Release
 
+# Runs when a version tag is pushed. A push to main no longer builds: every release pushes main and its
+# tag together, so that was a second build of the same commit whose files went nowhere, and the Tests
+# workflow already covers main.
+# Run by hand with a tag to build and release a tag that never got its release. Run by hand with no tag
+# to build the chosen branch and release nothing.
 on:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to build and release. Leave empty to build the chosen branch with no release."
+        required: false
+        default: ""
+
+env:
+  PYTHON_VERSION: "3.12"
+  # The tag being released: the one typed in for a run by hand, otherwise the tag that was pushed.
+  # Empty when the run releases nothing.
+  RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
 
 jobs:
+  # Linux and Windows. The release waits for these two only.
   build:
     strategy:
       matrix:
-        include:
-          - os: macos-latest
-            python-version: "3.12"
-          - os: ubuntu-22.04
-            python-version: "3.12"
-          - os: windows-latest
-            python-version: "3.12"
+        os: [ubuntu-22.04, windows-latest]
 
     runs-on: ${{ matrix.os }}
 
-    steps:
+    steps: &build_steps
       - name: Install Linux packages
         if: ${{ runner.os == 'Linux' }}
         run: |
@@ -37,11 +47,14 @@ jobs:
 
       - name: Check-out repository
         uses: actions/checkout@v4
+        with:
+          # A tag typed in for a run by hand has to be a real tag, or this step fails.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: "pip"
           cache-dependency-path: |
             **/requirements*.txt
@@ -60,16 +73,12 @@ jobs:
           pip install -Ur requirements.txt --find-links https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-22.04/
           pip install -Ur build-requirements.txt
 
-      - name: Set build vars
-        id: build-vars
-        shell: bash
-        run: echo "version=$(cat version)" >> "$GITHUB_OUTPUT"
-
+      # The Mac's steps, from "Install Dependencies" to "Build artifacts (macOS)", are plain shell that reads
+      # the version from its file, with no GitHub expressions. That lets the same steps run on a Mac that is
+      # not a GitHub runner when GitHub has none to give.
       - name: Build Executable
-        run: |
-          pyinstaller describealaign.spec
-        env:
-          APP_VERSION: ${{ steps.build-vars.outputs.version }}
+        shell: bash
+        run: APP_VERSION="$(cat version)" pyinstaller describealaign.spec
 
       - name: Build artifacts (macOS)
         if: ${{ runner.os == 'macOS' }}
@@ -82,7 +91,7 @@ jobs:
           productbuild \
             --package /tmp/describealaign-component.pkg \
             --product Package/product.plist \
-            --version '${{ steps.build-vars.outputs.version }}' \
+            --version "$(cat version)" \
             dist/describealaign.pkg
 
       - name: Build artifacts (Linux)
@@ -111,22 +120,61 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+  # The Mac build is a job of its own because GitHub sometimes has no Mac runner to give ("The job was
+  # not acquired by Runner of type hosted", cancelled after 15 minutes). While it was one of the three
+  # builds the release waited for, that left a version with no release at all. Now the release goes out
+  # with the Linux and Windows files, and the Mac installer joins it when this job has run: straight
+  # away on a normal day, or after "Re-run failed jobs" on a day GitHub had no runner.
+  build-mac:
+    runs-on: macos-latest
+    steps: *build_steps
+
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # True exactly when RELEASE_TAG above is set. A job's own `if` cannot read env, so the test is spelled out.
+    if: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download all build artifacts
+      - name: Download the Linux build
         uses: actions/download-artifact@v4
         with:
+          name: Linux-build
           path: artifacts/
-          merge-multiple: true
+
+      - name: Download the Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: Windows-build
+          path: artifacts/
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            artifacts/describealaign.tar.gz
+            artifacts/describealaign.zip
+          fail_on_unmatched_files: true
           generate_release_notes: true
+
+  # Skipped with the release when the run releases nothing, and when the Mac build did not run.
+  release-mac:
+    needs: [release, build-mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the Mac build
+        uses: actions/download-artifact@v4
+        with:
+          name: macOS-build
+          path: artifacts/
+
+      - name: Add the Mac installer to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" artifacts/describealaign.pkg --clobber --repo "$GITHUB_REPOSITORY"
