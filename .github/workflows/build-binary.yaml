@@ -52,7 +52,7 @@ jobs:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Setup Python
-        if: ${{ runner.environment == 'github-hosted' }}
+        if: ${{ runner.os != 'macOS' }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -61,9 +61,10 @@ jobs:
             **/requirements*.txt
 
       # setup-python installs Python with sudo, which our own Mac does not give it. uv keeps its Python in
-      # the runner's own folder. "Seeded" means the environment comes with pip, which the next steps call.
-      - name: Setup Python (our own Mac)
-        if: ${{ runner.environment == 'self-hosted' }}
+      # the runner's own folder. GitHub's Mac uses it too, so the installer is the same whichever Mac built
+      # it. "Seeded" means the environment comes with pip, which the next steps call.
+      - name: Setup Python (macOS)
+        if: ${{ runner.os == 'macOS' }}
         uses: astral-sh/setup-uv@v10.4.2
         env:
           UV_PYTHON_PREFERENCE: only-managed
@@ -133,15 +134,40 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
-  # The Mac build runs on our own Mac, because GitHub often has none to give ("The job was not acquired by
-  # Runner of type hosted"). It is a job of its own so that the release never waits for it: the release goes
-  # out with the Linux and Windows files, and the Mac installer joins it when this job has run. If the Mac is
-  # off, the job waits for it, for up to a day.
+  # The Mac build is a job of its own so that the release never waits for it: the release goes out with the
+  # Linux and Windows files, and the Mac installer joins it when it is built.
+  # GitHub often has no Mac to give ("The job was not acquired by Runner of type hosted"). When none has
+  # taken this job after 11 minutes, build-mac-backup cancels it and builds on our own Mac. The run then
+  # ends as "cancelled", though everything in it worked.
+  build-mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    concurrency: &one_mac_build
+      group: mac-build-${{ github.run_id }}
+      cancel-in-progress: true
+    steps: *build_steps
+
+  wait-for-mac:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      found: ${{ steps.wait.outputs.found }}
+    steps:
+      - uses: matalvernaz/quality-gate/wait-for-runner@v1
+        id: wait
+        with:
+          job: build-mac
+
+  # If our own Mac is off, this waits for it, for up to a day.
   # That Mac takes only pushed tags and runs started by hand. It stops anything else before the first step,
   # a pull request above all, so do not add a trigger here for one.
-  build-mac:
+  build-mac-backup:
+    needs: wait-for-mac
+    if: ${{ needs.wait-for-mac.outputs.found == 'false' }}
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
+    concurrency: *one_mac_build
     steps: *build_steps
 
   release:
@@ -175,9 +201,10 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
 
-  # Skipped with the release when the run releases nothing, and when the Mac build did not run.
+  # Skipped with the release when the run releases nothing, and when neither Mac built the installer.
   release-mac:
-    needs: [release, build-mac]
+    needs: [release, build-mac, build-mac-backup]
+    if: ${{ !cancelled() && needs.release.result == 'success' && (needs.build-mac.result == 'success' || needs.build-mac-backup.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
