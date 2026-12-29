@@ -52,12 +52,25 @@ jobs:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Setup Python
+        if: ${{ runner.environment == 'github-hosted' }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: "pip"
           cache-dependency-path: |
             **/requirements*.txt
+
+      # setup-python installs Python with sudo, which our own Mac does not give it. uv keeps its Python in
+      # the runner's own folder. "Seeded" means the environment comes with pip, which the next steps call.
+      - name: Setup Python (our own Mac)
+        if: ${{ runner.environment == 'self-hosted' }}
+        uses: astral-sh/setup-uv@v10.4.2
+        env:
+          UV_PYTHON_PREFERENCE: only-managed
+          UV_VENV_SEED: "1"
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          activate-environment: true
 
       - name: Install Dependencies
         if: ${{ runner.os != 'Linux' }}
@@ -74,8 +87,8 @@ jobs:
           pip install -Ur build-requirements.txt
 
       # The Mac's steps, from "Install Dependencies" to "Build artifacts (macOS)", are plain shell that reads
-      # the version from its file, with no GitHub expressions. That lets the same steps run on a Mac that is
-      # not a GitHub runner when GitHub has none to give.
+      # the version from its file, with no GitHub expressions. That lets the same steps be run by hand on a
+      # Mac when the runner is down.
       - name: Build Executable
         shell: bash
         run: APP_VERSION="$(cat version)" pyinstaller describealaign.spec
@@ -120,13 +133,15 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
-  # The Mac build is a job of its own because GitHub sometimes has no Mac runner to give ("The job was
-  # not acquired by Runner of type hosted", cancelled after 15 minutes). While it was one of the three
-  # builds the release waited for, that left a version with no release at all. Now the release goes out
-  # with the Linux and Windows files, and the Mac installer joins it when this job has run: straight
-  # away on a normal day, or after "Re-run failed jobs" on a day GitHub had no runner.
+  # The Mac build runs on our own Mac, because GitHub often has none to give ("The job was not acquired by
+  # Runner of type hosted"). It is a job of its own so that the release never waits for it: the release goes
+  # out with the Linux and Windows files, and the Mac installer joins it when this job has run. If the Mac is
+  # off, the job waits for it, for up to a day.
+  # That Mac takes only pushed tags and runs started by hand. It stops anything else before the first step,
+  # a pull request above all, so do not add a trigger here for one.
   build-mac:
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 60
     steps: *build_steps
 
   release:
